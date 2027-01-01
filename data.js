@@ -68,7 +68,8 @@ function demoBackend(realDay) {
     async savePush() { /* בהדגמה אין שרת ששולח */ },
     async listClips() { return st.clips.filter((c) => c.expires > Date.now()).map((c) => ({ ...c, reactions: st.reactions.filter((r) => r.clip_id === c.id) })); },
     async clipUrl(id) { return blobs.get(id) || null; },
-    async uploadClip(blob, day, caption, onProgress) {
+    async thumbs(ids) { const o = {}; ids.forEach((id) => { if (blobs.get(id)) o[id] = { url: blobs.get(id), kind: 'video' }; }); return o; },
+    async uploadClip(blob, day, caption, onProgress, thumb) {
       const id = 'c' + Date.now();
       blobs.set(id, URL.createObjectURL(blob));
       for (let p = 0; p <= 100; p += 20) { onProgress && onProgress(p); await new Promise((r) => setTimeout(r, 120)); }
@@ -157,18 +158,22 @@ async function realBackend(realDay) {
       return data || [];
     },
     async clipUrl(id) { const d = await fn('clip-url', { action: 'view', clip_id: id }); return d.url; },
-    async uploadClip(blob, day, caption, onProgress) {
-      const d = await fn('clip-url', { action: 'upload', member_id: meId, day, caption, content_type: blob.type || 'video/mp4', size: blob.size });
+    async thumbs(ids) { if (!ids.length) return {}; const d = await fn('clip-url', { action: 'thumbs', clip_ids: ids }); return d.thumbs || {}; },
+    async uploadClip(blob, day, caption, onProgress, thumb) {
+      if (!blob || blob.size < 20000) throw new Error('הסרטון יצא ריק. צלם שוב או בחר מהגלריה');
+      const d = await fn('clip-url', { action: 'upload', member_id: meId, day, caption, content_type: blob.type || 'video/mp4', size: blob.size, has_thumb: !!thumb });
+      if (thumb && d.thumb_url) { try { await fetch(d.thumb_url, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: thumb }); } catch (e) { /* בלי תמונה זה עדיין עובד */ } }
       await new Promise((resolve, reject) => {
         const x = new XMLHttpRequest();
         x.open('PUT', d.url);
         x.setRequestHeader('Content-Type', blob.type || 'video/mp4');
         x.upload.onprogress = (e) => e.lengthComputable && onProgress && onProgress(Math.round((e.loaded / e.total) * 100));
-        x.onload = () => (x.status < 300 ? resolve() : reject(new Error('ההעלאה נכשלה')));
+        x.onload = () => (x.status < 300 ? resolve() : reject(new Error('ההעלאה נכשלה. נסה שוב')));
         x.onerror = () => reject(new Error('ההעלאה נכשלה. בדוק את החיבור'));
         x.send(blob);
       });
-      await sb.from('clips').update({ ready: true }).eq('id', d.clip_id);
+      // השרת בודק שהקובץ באמת הגיע ולא ריק, ורק אז הסרטון נחשב
+      await fn('clip-url', { action: 'commit', member_id: meId, clip_id: d.clip_id });
     },
     async react(clipId, kind, on) {
       if (on) await sb.from('reactions').insert({ clip_id: clipId, member_id: meId, kind });

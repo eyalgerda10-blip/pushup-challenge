@@ -235,7 +235,7 @@ function vClips() {
       const cnt = (k) => c.reactions.filter((r) => r.kind === k).length;
       const mine = (k) => c.reactions.some((r) => r.kind === k && r.member_id === meId);
       return `<div style="display:flex;flex-direction:column;gap:8px">
-        <button class="thumb" data-act="play" data-id="${esc(c.id)}" aria-label="נגן את הסרטון של ${esc(name(c.member_id))}">${ICON.play}<span class="who">${esc(name(c.member_id))}</span><span class="when">${ago(c.created_at)}</span></button>
+        <button class="thumb" data-act="play" data-id="${esc(c.id)}" aria-label="נגן את הסרטון של ${esc(name(c.member_id))}" style="overflow:hidden;padding:0">${thumbHtml(c.id)}<span style="position:relative;display:flex;filter:drop-shadow(0 1px 4px rgba(0,0,0,.6))">${ICON.play}</span><span class="who">${esc(name(c.member_id))}</span><span class="when">${ago(c.created_at)}</span></button>
         ${c.caption ? `<span class="sm">${esc(c.caption)}</span>` : ''}
         <div class="row" style="gap:6px">
           <button class="react ${mine('fire') ? 'on' : ''}" data-act="react" data-id="${esc(c.id)}" data-k="fire" aria-label="אש"><span style="color:#FF9B3D">${ICON.flame}</span>${cnt('fire')}</button>
@@ -340,9 +340,40 @@ async function render() {
   if (r === 'record' && S.stream) { const v = document.getElementById('live'); v.srcObject = S.stream; }
 }
 
-async function refresh() { S.data = await S.be.load(); S.clips = await S.be.listClips().catch(() => S.clips); render(); }
+async function refresh() { S.data = await S.be.load(); await loadClips(); render(); }
+
+// תמונה קטנה מתוך כל סרטון. לסרטונים בלי תמונה מציגים פריים מהסרטון עצמו.
+S.thumbs = {};
+function thumbHtml(id) {
+  const t = S.thumbs[id];
+  if (!t) return '';
+  const st = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover';
+  return t.kind === 'img' ? `<img src="${esc(t.url)}" alt="" style="${st}">` : `<video src="${esc(t.url)}#t=0.5" preload="metadata" muted playsinline style="${st};pointer-events:none"></video>`;
+}
+async function loadClips() {
+  S.clips = await S.be.listClips().catch(() => S.clips || []);
+  const need = S.clips.map((c) => c.id).filter((id) => !S.thumbs[id]);
+  if (need.length) S.be.thumbs(need).then((m) => { Object.assign(S.thumbs, m); if (S.route === 'clips') render(); }).catch(() => {});
+}
+async function makeThumb(blob) {
+  try {
+    const url = URL.createObjectURL(blob);
+    const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = url;
+    await withTimeout(new Promise((r, j) => { v.onloadeddata = r; v.onerror = j; }), 8000);
+    v.currentTime = Math.min(1, (v.duration || 2) / 2);
+    await withTimeout(new Promise((r) => (v.onseeked = r)), 5000);
+    const w = 360, h = Math.round((w * v.videoHeight) / (v.videoWidth || w)) || 360;
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(v, 0, 0, w, h);
+    URL.revokeObjectURL(url);
+    const b = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.7));
+    return b && b.size > 2000 ? b : null;
+  } catch (e) { return null; }
+}
 
 // ---------- מצלמה וסרטונים ----------
+// איכות הסרטונים: בערך 480p ו-0.7 מגה-ביט לשנייה, כדי לחסוך בתעבורה ועדיין לראות ברור את השכיבה
+const VIDEO_BPS = 700000, AUDIO_BPS = 48000, MAX_SIDE = 854;
 function pickMime() {
   const list = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
   return list.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
@@ -363,12 +394,14 @@ function toggleRec() {
   if (S.recorder && S.recorder.state === 'recording') { S.recorder.stop(); return; }
   const chunks = [];
   const mime = pickMime();
-  S.recorder = new MediaRecorder(S.stream, { mimeType: mime || undefined, videoBitsPerSecond: 900000, audioBitsPerSecond: 64000 });
+  S.recorder = new MediaRecorder(S.stream, { mimeType: mime || undefined, videoBitsPerSecond: VIDEO_BPS, audioBitsPerSecond: AUDIO_BPS });
   S.recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   S.recorder.onstop = () => {
     clearInterval(S.timer);
     const blob = new Blob(chunks, { type: (mime || 'video/mp4').split(';')[0] });
-    stopCamera(); setRecording(blob);
+    stopCamera();
+    if (blob.size < 20000) { toast('הצילום לא נשמר. נסה שוב, או בחר סרטון מהגלריה'); openCamera(); return; }
+    setRecording(blob);
   };
   S.recorder.start(1000); S.recStart = Date.now();
   render();
@@ -383,7 +416,7 @@ async function shrinkVideo(file, onProgress) {
   const src = URL.createObjectURL(file);
   const v = document.createElement('video'); v.src = src; v.playsInline = true; v.muted = false;
   await new Promise((r, j) => { v.onloadedmetadata = r; v.onerror = j; });
-  const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+  const scale = Math.min(1, MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
   const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * scale / 2) * 2; c.height = Math.round(v.videoHeight * scale / 2) * 2;
   const ctx = c.getContext('2d');
   const stream = c.captureStream(24);
@@ -392,7 +425,7 @@ async function shrinkVideo(file, onProgress) {
     srcNode.connect(dest); dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
   } catch (e) { /* בלי סאונד אם הדפדפן לא מאפשר */ }
   const mime = pickMime(); const chunks = [];
-  const rec = new MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond: 900000, audioBitsPerSecond: 64000 });
+  const rec = new MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond: VIDEO_BPS, audioBitsPerSecond: AUDIO_BPS });
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   const done = new Promise((r) => (rec.onstop = r));
   let raf; const draw = () => { ctx.drawImage(v, 0, 0, c.width, c.height); onProgress && onProgress(Math.round((v.currentTime / v.duration) * 100)); raf = requestAnimationFrame(draw); };
@@ -402,17 +435,24 @@ async function shrinkVideo(file, onProgress) {
   return new Blob(chunks, { type: (mime || 'video/mp4').split(';')[0] });
 }
 
+const MAX_UPLOAD = 300 * 1048576;
+const TOO_BIG = 'הסרטון גדול מדי, מעל 300 מגה. צלם בתוך האפליקציה או קצר אותו בגלריה';
 async function pickFile(file) {
   if (!file) return;
   stopCamera();
-  if (file.size > 60 * 1048576 && window.MediaRecorder && HTMLCanvasElement.prototype.captureStream) {
+  if (window.MediaRecorder && HTMLCanvasElement.prototype.captureStream) {
     S.recBlob = file; S.recUrl = URL.createObjectURL(file); S.upload = 0; S.upMsg = 'מקטין את הסרטון... אל תסגור את המסך'; go('send');
     try {
       const small = await shrinkVideo(file, (p) => { S.upload = p; const el = document.querySelector('.bar i'); if (el) el.style.width = p + '%'; });
-      S.upMsg = ''; setRecording(small);
-    } catch (e) { S.upload = null; S.upMsg = ''; toast('לא הצלחתי להקטין, נשלח את המקורי'); render(); }
+      S.upMsg = '';
+      // בחלק מהטלפונים ההקטנה מחזירה קובץ ריק. אז שולחים את המקורי
+      if (!small || small.size < 50000 || small.size >= file.size) { if (file.size > MAX_UPLOAD) { S.upload = null; toast(TOO_BIG); go('clips'); return; } setRecording(file); return; }
+      setRecording(small);
+    } catch (e) { S.upload = null; S.upMsg = ''; if (file.size > MAX_UPLOAD) { toast(TOO_BIG); go('clips'); } else { toast('לא הצלחתי להקטין, נשלח את המקורי'); setRecording(file); } }
     return;
   }
+  if (file.size > MAX_UPLOAD) return toast(TOO_BIG);
+  if (file.size < 20000) return toast('הקובץ ריק. בחר סרטון אחר');
   setRecording(file);
 }
 
@@ -420,8 +460,9 @@ async function sendClip() {
   const cap = (document.getElementById('cap') || {}).value || '';
   S.upload = 0; S.upMsg = 'מעלה...'; render();
   try {
-    await S.be.uploadClip(S.recBlob, S.today, cap.trim(), (p) => { S.upload = p; const el = document.querySelector('.bar i'); if (el) el.style.width = p + '%'; });
-    S.upload = null; S.clips = await S.be.listClips(); toast('הסרטון נשלח. עכשיו אפשר לסמן שסיימת'); go('home');
+    const thumb = await makeThumb(S.recBlob);
+    await S.be.uploadClip(S.recBlob, S.today, cap.trim(), (p) => { S.upload = p; const el = document.querySelector('.bar i'); if (el) el.style.width = p + '%'; }, thumb);
+    S.upload = null; await loadClips(); toast('הסרטון נשלח. עכשיו אפשר לסמן שסיימת'); go('home');
   } catch (e) { S.upload = null; toast(e.message); render(); }
 }
 
@@ -430,7 +471,8 @@ async function playClip(id) {
   try { url = await S.be.clipUrl(id); } catch (e) { return toast(e.message); }
   if (!url) return toast('הסרטון כבר לא זמין');
   const o = document.createElement('div'); o.className = 'overlay';
-  o.innerHTML = `<video src="${esc(url)}" controls autoplay playsinline></video><button class="btn ghost" style="max-width:200px;margin-top:16px">סגור</button>`;
+  const t = S.thumbs[id];
+  o.innerHTML = `<video src="${esc(url)}" ${t && t.kind === 'img' ? `poster="${esc(t.url)}"` : ''} preload="none" controls autoplay playsinline></video><button class="btn ghost" style="max-width:200px;margin-top:16px">סגור</button>`;
   o.querySelector('button').onclick = () => o.remove();
   document.body.appendChild(o);
 }
@@ -526,7 +568,7 @@ $app.addEventListener('click', async (e) => {
     case 'react': await run(async () => {
       const c = S.clips.find((x) => x.id === el.dataset.id); const k = el.dataset.k;
       const on = !c.reactions.some((r) => r.kind === k && r.member_id === S.data.me);
-      await S.be.react(c.id, k, on); S.clips = await S.be.listClips(); render();
+      await S.be.react(c.id, k, on); await loadClips(); render();
     }); break;
   }
 });
@@ -569,13 +611,13 @@ async function start() {
     S.data = await S.be.load();
     const r = location.hash.slice(1);
     S.route = ['group', 'clips', 'year', 'badges'].includes(r) ? r : 'home';
-    S.clips = await S.be.listClips().catch(() => []);
+    await loadClips();
     render();
     return;
   }
   if (S.ob.code) S.ob.preview = await S.be.preview(S.ob.code).catch(() => null);
   S.route = 'welcome'; render();
 }
-window.addEventListener('hashchange', async () => { if (location.hash === '#clips' && S.be && S.data) { S.clips = await S.be.listClips(); render(); } });
+window.addEventListener('hashchange', async () => { if (location.hash === '#clips' && S.be && S.data) { await loadClips(); render(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.data && !['record', 'send'].includes(S.route)) refresh().catch(() => {}); });
 start().catch((e) => { $app.innerHTML = `<div class="screen full"><h1>משהו השתבש</h1><p class="muted">${esc(e.message)}</p><button class="btn" onclick="location.reload()">נסה שוב</button></div>`; });
