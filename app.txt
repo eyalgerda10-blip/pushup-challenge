@@ -47,6 +47,9 @@ function compute() {
   return { rows, mine: rows.find((r) => r.me) };
 }
 
+// יש לי סרטון של היום? בלי סרטון אי אפשר לסמן
+const hasClipToday = () => S.clips.some((c) => c.member_id === S.data.me && c.day === S.today);
+
 // ---------- ניווט ----------
 function go(route) { S.route = route; location.hash = route; render(); window.scrollTo(0, 0); }
 window.addEventListener('hashchange', () => {
@@ -172,7 +175,10 @@ function vHome() {
       <span class="big" style="color:${st.doneToday ? 'var(--acc)' : '#fff'}">${num}</span>
       <span style="font-size:20px;font-weight:700">${pen ? `${S.today} של היום ועוד ${pen} עונש` : 'שכיבות סמיכה'}</span>
     </div>
-    <button class="btn ${st.doneToday ? '' : 'ghost'}" data-act="checkin">${ICON.check}${st.doneToday ? `בוצע! מחר ${S.today + 1}` : `סיימתי את כל ה-${num}`}</button>
+    ${st.doneToday || hasClipToday()
+      ? `<button class="btn ${st.doneToday ? '' : 'ghost'}" data-act="checkin">${ICON.check}${st.doneToday ? `בוצע! מחר ${S.today + 1}` : `סיימתי את כל ה-${num}`}</button>`
+      : `<button class="btn ghost" data-act="checkin" aria-disabled="true" style="opacity:.45;border-color:var(--border);color:var(--muted)">${ICON.lock}סיימתי את כל ה-${num}</button>
+         <button class="btn" data-act="record">${ICON.cam}שלח סרטון של היום כדי לפתוח</button>`}
     ${st.debtLeft > 0 || pen ? `<div class="debt row" style="gap:12px">
       <span style="color:var(--debt)">${ICON.turtle}</span>
       <div style="display:flex;flex-direction:column;flex:1"><span class="md" style="font-weight:700">אתה על ספסל החובות</span>
@@ -331,7 +337,7 @@ async function render() {
   if (r === 'record' && S.stream) { const v = document.getElementById('live'); v.srcObject = S.stream; }
 }
 
-async function refresh() { S.data = await S.be.load(); if (S.route === 'clips') S.clips = await S.be.listClips(); render(); }
+async function refresh() { S.data = await S.be.load(); S.clips = await S.be.listClips().catch(() => S.clips); render(); }
 
 // ---------- מצלמה וסרטונים ----------
 function pickMime() {
@@ -412,7 +418,7 @@ async function sendClip() {
   S.upload = 0; S.upMsg = 'מעלה...'; render();
   try {
     await S.be.uploadClip(S.recBlob, S.today, cap.trim(), (p) => { S.upload = p; const el = document.querySelector('.bar i'); if (el) el.style.width = p + '%'; });
-    S.upload = null; toast('נשלח. החבר\'ה כבר יכולים לראות'); S.clips = await S.be.listClips(); go('clips');
+    S.upload = null; S.clips = await S.be.listClips(); toast('הסרטון נשלח. עכשיו אפשר לסמן שסיימת'); go('home');
   } catch (e) { S.upload = null; toast(e.message); render(); }
 }
 
@@ -465,6 +471,7 @@ $app.addEventListener('click', async (e) => {
     case 'remind-off': await run(async () => { await S.be.setReminder(null); await refresh(); go('home'); }); break;
     case 'checkin': await run(async () => {
       const { mine } = compute();
+      if (!mine.st.doneToday && !hasClipToday()) { toast('קודם שולחים סרטון של היום'); return; }
       if (mine.st.doneToday) { if (!confirm('לבטל את הסימון של היום?')) return; await S.be.undo(S.today); }
       else await S.be.checkin(S.today, mine.st.targetToday);
       await refresh();
@@ -535,9 +542,8 @@ async function start() {
     S.data = await S.be.load();
     const r = location.hash.slice(1);
     S.route = ['group', 'clips', 'year', 'badges'].includes(r) ? r : 'home';
-    if (S.route === 'clips') S.clips = await S.be.listClips();
+    S.clips = await S.be.listClips().catch(() => []);
     render();
-    if (S.route !== 'clips') S.be.listClips().then((c) => (S.clips = c)).catch(() => {});
     return;
   }
   if (S.ob.code) S.ob.preview = await S.be.preview(S.ob.code).catch(() => null);
