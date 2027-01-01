@@ -168,7 +168,7 @@ function vHome() {
     ${demoNote()}
     <div class="between">
       <div style="display:flex;flex-direction:column"><span class="sm muted">${hebDate(S.year, S.today, true)}</span><span style="font-size:19px;font-weight:700">יום ${S.today} מתוך 365</span></div>
-      <span class="pill" style="color:var(--acc)">${ICON.flame}<span style="color:#fff">${st.streak} ברצף</span></span>
+      <div class="row"><span class="pill" style="color:var(--acc)">${ICON.flame}<span style="color:#fff">${st.streak} ברצף</span></span><button class="iconbtn" data-act="settings" aria-label="הגדרות">${ICON.gear}</button></div>
     </div>
     <div class="center">
       <span class="md muted">${st.doneToday ? 'היום הושלם' : 'היום עושים'}</span>
@@ -291,10 +291,13 @@ function vSettings() {
   const { rows, mine } = compute();
   const admin = mine.is_admin;
   return `<div class="screen">
-    <div class="between"><h1>הגדרות</h1><a href="#group" class="iconbtn" aria-label="סגור">${ICON.close}</a></div>
+    <div class="between"><h1>הגדרות</h1><a href="#home" class="iconbtn" aria-label="סגור">${ICON.close}</a></div>
+    <span class="sm muted">אתה בקבוצה ${esc(S.data.group.name)} בשם ${esc(mine.name)}</span>
     <div class="card between"><div style="display:flex;flex-direction:column"><span class="md" style="font-weight:700">תזכורת יומית</span><span class="sm muted">${mine.remind_time ? 'כל יום ב-' + String(mine.remind_time).slice(0, 5) : 'כבויה'}</span></div><button class="pill" style="border:none;color:var(--acc);cursor:pointer;height:44px" data-act="edit-remind">שנה</button></div>
+    <div class="card between"><div style="display:flex;flex-direction:column"><span class="md" style="font-weight:700">התראות בטלפון</span><span class="sm muted">${S.pushOn ? 'פועלות' : 'כבויות. בלי זה התזכורת לא תגיע'}</span></div>${S.pushOn ? '' : `<button class="pill" style="border:none;color:var(--acc);cursor:pointer;height:44px" data-act="push-on">הפעל</button>`}</div>
     <div class="card between"><div style="display:flex;flex-direction:column"><span class="md" style="font-weight:700">קוד הקבוצה</span><span class="sm muted">${esc(S.data.group.code)}</span></div><button class="pill" style="border:none;color:var(--acc);cursor:pointer;height:44px" data-act="invite">${ICON.share}שלח קישור</button></div>
     ${admin ? `<span class="md" style="font-weight:700;margin-top:8px">חברים בקבוצה</span>${rows.filter((r) => !r.me).map((r) => `<div class="card between"><span class="md">${esc(r.name)}</span><button class="link" style="color:var(--coral)" data-act="kick" data-id="${esc(r.id)}" data-name="${esc(r.name)}">הוצא</button></div>`).join('')}` : ''}
+    <button class="link" data-act="ob-recover">להיכנס לקבוצה אחרת עם קוד שחזור</button>
     ${DEMO ? `<button class="link muted" data-act="reset-demo">אפס את ההדגמה</button>` : ''}
   </div>${nav('')}`;
 }
@@ -434,15 +437,30 @@ async function playClip(id) {
 
 // ---------- התראות ----------
 function b64ToUint8(b64) { const p = '='.repeat((4 - (b64.length % 4)) % 4); const raw = atob((b64 + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...raw].map((c) => c.charCodeAt(0))); }
-async function enablePush() {
-  if (!('Notification' in window) || !('serviceWorker' in navigator)) return false;
-  const perm = await Notification.requestPermission();
-  if (perm !== 'granted') return false;
-  const reg = await navigator.serviceWorker.ready;
-  if (DEMO || !CFG.vapidPublicKey) { reg.showNotification('היום ' + S.today + ' שכיבות', { body: 'ככה תיראה התזכורת', icon: 'icons/icon-192.png' }); return true; }
-  const sub = (await reg.pushManager.getSubscription()) || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToUint8(CFG.vapidPublicKey) }));
-  await S.be.savePush(sub);
-  return true;
+// מחזיר טקסט שמסביר מה קרה. את בקשת ההרשאה חייבים לשלוח מיד בלחיצה, לפני כל המתנה, אחרת האייפון לא מציג את החלון.
+function askPermissionNow() {
+  if (!('Notification' in window)) return Promise.resolve('unsupported');
+  if (Notification.permission !== 'default') return Promise.resolve(Notification.permission);
+  return Notification.requestPermission();
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, j) => setTimeout(() => j(new Error('timeout')), ms))]);
+async function finishPush(permPromise) {
+  if (isIOS() && !isStandalone()) return 'באייפון ההתראות עובדות רק כשפותחים את האתגר מהסמל במסך הבית';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return 'הטלפון הזה לא תומך בהתראות מהאתגר. באייפון צריך גרסה 16.4 ומעלה';
+  const perm = await permPromise;
+  if (perm === 'denied') return isIOS() ? 'ההתראות חסומות. פותחים הגדרות בטלפון, יורדים ל-365, נכנסים להתראות ומדליקים' : 'ההתראות חסומות. צריך לאפשר אותן בהגדרות של הדפדפן';
+  if (perm !== 'granted') return 'לא אישרת התראות. אפשר לנסות שוב מההגדרות';
+  let reg;
+  try { reg = await withTimeout(navigator.serviceWorker.ready, 8000); } catch (e) { return 'ההתראות לא הצליחו להתחבר. סגור את האתגר לגמרי ופתח שוב'; }
+  if (DEMO || !CFG.vapidPublicKey) { reg.showNotification('היום ' + S.today + ' שכיבות', { body: 'ככה תיראה התזכורת', icon: 'icons/icon-192.png' }); return 'ok'; }
+  try {
+    const sub = (await reg.pushManager.getSubscription()) || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToUint8(CFG.vapidPublicKey) }));
+    await S.be.savePush(sub);
+  } catch (e) { return e.message && /שרת/.test(e.message) ? e.message : 'ההרשמה להתראות נכשלה. נסה שוב מההגדרות'; }
+  return 'ok';
+}
+async function hasPushSub() {
+  try { const reg = await withTimeout(navigator.serviceWorker.ready, 3000); return !!(await reg.pushManager.getSubscription()); } catch (e) { return false; }
 }
 
 // ---------- אירועים ----------
@@ -456,18 +474,27 @@ $app.addEventListener('click', async (e) => {
     case 'ob-create': S.ob.mode = 'create'; go('profile'); break;
     case 'ob-havecode': S.ob.mode = 'join'; S.ob.codeFromLink = false; go('profile'); break;
     case 'ob-recover': go('recover'); break;
-    case 'ob-back': go('welcome'); break;
+    case 'ob-back': go(S.data ? 'settings' : 'welcome'); break;
     case 'color': e.preventDefault(); S.ob.color = +el.dataset.i; document.querySelectorAll('.colors button').forEach((b, i) => b.classList.toggle('on', i === S.ob.color)); break;
     case 'os': S.ob.os = el.dataset.os; render(); break;
     case 'ob-remind': go('remind'); break;
     case 'time': S.ob.time = el.dataset.t; render(); break;
-    case 'remind-on': await run(async () => {
-      const t = S.ob.time || '19:00';
-      await S.be.setReminder(t);
-      const ok = !(isIOS() && !isStandalone()) && await enablePush().catch(() => false);
-      toast(ok ? 'התזכורת מופעלת ל-' + t : 'השעה נשמרה. ההתראות יופעלו כשתאשר אותן');
-      await refresh(); go('home');
-    }); break;
+    case 'remind-on': {
+      const permP = askPermissionNow(); // חייב לקרות מיד בלחיצה
+      await run(async () => {
+        const t = S.ob.time || '19:00';
+        await S.be.setReminder(t);
+        const res = await finishPush(permP);
+        toast(res === 'ok' ? 'התזכורת מופעלת כל יום ב-' + t : 'השעה נשמרה. ' + res);
+        await refresh(); go('home');
+      });
+      break;
+    }
+    case 'push-on': {
+      const permP = askPermissionNow();
+      await run(async () => { const res = await finishPush(permP); toast(res === 'ok' ? 'ההתראות פועלות' : res); render(); });
+      break;
+    }
     case 'remind-off': await run(async () => { await S.be.setReminder(null); await refresh(); go('home'); }); break;
     case 'checkin': await run(async () => {
       const { mine } = compute();
@@ -479,7 +506,7 @@ $app.addEventListener('click', async (e) => {
     }); break;
     case 'sort': S.sort = el.dataset.k; render(); break;
     case 'sum': S.sumMode = el.dataset.m; render(); break;
-    case 'settings': go('settings'); break;
+    case 'settings': go('settings'); hasPushSub().then((v) => { S.pushOn = v; if (S.route === 'settings') render(); }); break;
     case 'edit-remind': { const { mine } = compute(); S.ob.time = mine.remind_time ? String(mine.remind_time).slice(0, 5) : '19:00'; go('remindEdit'); break; }
     case 'invite': {
       const url = location.origin + location.pathname + '?g=' + encodeURIComponent(S.data.group.code);
@@ -534,7 +561,7 @@ async function start() {
   const realDay = year === S.year ? day : (year < S.year ? 1 : 365);
   S.be = await makeBackend(realDay);
   S.today = S.be.today;
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
   const code = new URLSearchParams(location.search).get('g');
   if (code) { S.ob.code = code.toUpperCase(); S.ob.codeFromLink = true; S.ob.mode = 'join'; }
   const sess = await S.be.session();

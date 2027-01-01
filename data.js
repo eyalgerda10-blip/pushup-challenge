@@ -104,7 +104,10 @@ async function realBackend(realDay) {
     if (data && data.error) throw new Error(data.error);
     return data;
   };
+  // הטלפון זוכר איזה חבר הוא (אם פעם היה ביותר מקבוצה אחת, הולכים לזאת שנכנס אליה אחרונה)
+  const ME_KEY = 'pushup365-member';
   let meId = null;
+  const setMe = (id) => { meId = id; try { localStorage.setItem(ME_KEY, id); } catch (e) { /* */ } return id; };
   const fn = async (name, body) => {
     const { data, error } = await sb.functions.invoke(name, { body });
     if (error) throw new Error('השרת לא הגיב. נסה שוב');
@@ -117,15 +120,17 @@ async function realBackend(realDay) {
     async session() {
       const { data } = await sb.auth.getSession();
       if (!data.session) return null;
-      const { data: rows } = await sb.from('members').select('id, group_id').eq('user_id', data.session.user.id).limit(1);
+      const { data: rows } = await sb.from('members').select('id, group_id, created_at').eq('user_id', data.session.user.id).order('created_at', { ascending: false });
       if (!rows || !rows.length) return null;
-      meId = rows[0].id;
+      let saved = null; try { saved = localStorage.getItem(ME_KEY); } catch (e) { /* */ }
+      const pick = rows.find((r) => r.id === saved) || rows[0];
+      setMe(pick.id);
       return { memberId: meId };
     },
     async preview(code) { const d = await rpc('group_preview', { p_code: code }); return d; },
-    async createGroup(groupName, name, color, pin) { const d = await rpc('create_group', { p_group_name: groupName, p_name: name, p_color: color, p_pin: pin }); meId = d.member_id; return { memberId: meId, code: d.code }; },
-    async joinGroup(code, name, color, pin) { const d = await rpc('join_group', { p_code: code, p_name: name, p_color: color, p_pin: pin }); meId = d.member_id; return { memberId: meId }; },
-    async recover(code, name, pin) { const d = await rpc('recover_member', { p_code: code, p_name: name, p_pin: pin }); meId = d.member_id; return { memberId: meId }; },
+    async createGroup(groupName, name, color, pin) { const d = await rpc('create_group', { p_group_name: groupName, p_name: name, p_color: color, p_pin: pin }); setMe(d.member_id); return { memberId: meId, code: d.code }; },
+    async joinGroup(code, name, color, pin) { const d = await rpc('join_group', { p_code: code, p_name: name, p_color: color, p_pin: pin }); setMe(d.member_id); return { memberId: meId }; },
+    async recover(code, name, pin) { const d = await rpc('recover_member', { p_code: code, p_name: name, p_pin: pin }); setMe(d.member_id); return { memberId: meId }; },
     async load() {
       const { data: me } = await sb.from('members').select('group_id').eq('id', meId).single();
       const [g, m, c] = await Promise.all([
@@ -137,10 +142,15 @@ async function realBackend(realDay) {
     },
     async checkin(day, count) { const { error } = await sb.from('checkins').insert({ member_id: meId, day, count }); if (error) throw new Error(error.message); },
     async undo(day) { await sb.from('checkins').delete().eq('member_id', meId).eq('day', day); },
-    async setReminder(time) { const { error } = await sb.from('members').update({ remind_time: time }).eq('id', meId); if (error) throw new Error(error.message); },
+    async setReminder(time) {
+      const { data, error } = await sb.from('members').update({ remind_time: time }).eq('id', meId).select('id');
+      if (error || !data || !data.length) throw new Error('השעה לא נשמרה בשרת. נסה שוב');
+    },
     async savePush(sub) {
       const j = sub.toJSON();
-      await sb.from('push_subs').upsert({ endpoint: j.endpoint, member_id: meId, p256dh: j.keys.p256dh, auth: j.keys.auth });
+      await sb.from('push_subs').delete().eq('endpoint', j.endpoint);
+      const { error } = await sb.from('push_subs').insert({ endpoint: j.endpoint, member_id: meId, p256dh: j.keys.p256dh, auth: j.keys.auth });
+      if (error) throw new Error('ההרשמה להתראות לא נשמרה בשרת');
     },
     async listClips() {
       const { data } = await sb.from('clips').select('id, member_id, day, caption, created_at, reactions(member_id, kind)').eq('ready', true).order('created_at', { ascending: false });
@@ -148,7 +158,7 @@ async function realBackend(realDay) {
     },
     async clipUrl(id) { const d = await fn('clip-url', { action: 'view', clip_id: id }); return d.url; },
     async uploadClip(blob, day, caption, onProgress) {
-      const d = await fn('clip-url', { action: 'upload', day, caption, content_type: blob.type || 'video/mp4', size: blob.size });
+      const d = await fn('clip-url', { action: 'upload', member_id: meId, day, caption, content_type: blob.type || 'video/mp4', size: blob.size });
       await new Promise((resolve, reject) => {
         const x = new XMLHttpRequest();
         x.open('PUT', d.url);
